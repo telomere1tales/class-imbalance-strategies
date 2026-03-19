@@ -1,0 +1,414 @@
+---
+title: "Class Imbalance Strategies - Comparative Analysis"
+author: "Noelia Caba Martin"
+date: "2026-03-19"
+output: html_document
+---
+
+## Introduction
+
+Class imbalance is one of the most common challenges in clinical machine 
+learning. When one class is significantly underrepresented, standard 
+algorithms tend to ignore the minority class — predicting the majority 
+class for almost all cases and achieving high accuracy while missing 
+the clinically important cases.
+
+**Why this matters in medicine:**
+- Disease prevalence is often low (1-15%)
+- Missing a positive case (false negative) has serious consequences
+- Standard accuracy metrics are misleading with imbalanced data
+
+This project compares five strategies for handling class imbalance 
+using the NHANES diabetes dataset (89.5% No, 10.5% Yes):
+
+1. **No balancing** — baseline model
+2. **Class weights** — penalize minority class errors more heavily
+3. **SMOTE** — generate synthetic minority samples
+4. **Undersampling** — reduce majority class
+5. **SMOTE + Undersampling** — hybrid approach
+
+**Key evaluation metrics:**
+- **PR-AUC** — most informative for imbalanced data
+- **F1 Score** — balances precision and recall
+- **Sensitivity** — critical for clinical screening
+
+## Setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+```{r libraries}
+library(tidyverse)
+library(caret)
+library(randomForest)
+library(pROC)
+library(MLmetrics)
+library(precrec)
+library(themis)
+library(NHANES)
+library(ggplot2)
+```
+
+## Data Preparation
+```{r data-preparation}
+# Load and clean data
+set.seed(123)
+
+data(NHANES)
+
+nhanes_imb <- NHANES %>%
+  select(Gender, Age, Race1, BMI, BPSysAve,
+         BPDiaAve, TotChol, PhysActive,
+         SleepHrsNight, Diabetes) %>%
+  distinct() %>%
+  filter(!is.na(Diabetes)) %>%
+  filter(!is.na(BMI)) %>%
+  filter(!is.na(BPSysAve)) %>%
+  filter(!is.na(TotChol)) %>%
+  filter(!is.na(PhysActive)) %>%
+  drop_na()
+
+# Check class balance
+cat("Class distribution:\n")
+print(prop.table(table(nhanes_imb$Diabetes)))
+
+# Preprocessing
+preproc <- preProcess(
+  nhanes_imb %>% select(-Diabetes),
+  method = c("center", "scale")
+)
+nhanes_processed <- predict(preproc, nhanes_imb)
+
+# Split into training (80%) and test (20%)
+train_index <- createDataPartition(nhanes_processed$Diabetes,
+                                   p = 0.8,
+                                   list = FALSE)
+train_data <- nhanes_processed[train_index, ]
+test_data <- nhanes_processed[-train_index, ]
+
+cat("\nTraining set:", nrow(train_data), "observations\n")
+cat("Test set:", nrow(test_data), "observations\n")
+```
+
+The dataset confirms significant class imbalance with **89.5% non-diabetic** 
+and **10.5% diabetic** cases. This imbalance will be addressed using 
+five different strategies, compared on the same test set.
+
+## Strategy Comparison
+
+We now train five Random Forest models, each using a different strategy 
+to handle class imbalance. All models use the same training and test 
+sets for fair comparison.
+
+```{r train-models}
+# Define cross-validation control
+cv_control_base <- trainControl(
+  method = "cv", number = 5,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+
+# 1. No balancing - baseline
+set.seed(123)
+model_none <- train(
+  Diabetes ~ ., data = train_data,
+  method = "rf", metric = "ROC",
+  trControl = cv_control_base,
+  tuneGrid = expand.grid(mtry = 3),
+  ntree = 300
+)
+
+# 2. Class weights
+model_weights <- train(
+  Diabetes ~ ., data = train_data,
+  method = "rf", metric = "ROC",
+  trControl = cv_control_base,
+  tuneGrid = expand.grid(mtry = 3),
+  ntree = 300,
+  classwt = c("No" = 1, "Yes" = 9)
+)
+
+# 3. SMOTE
+cv_smote <- trainControl(
+  method = "cv", number = 5,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final",
+  sampling = "smote"
+)
+set.seed(123)
+model_smote <- train(
+  Diabetes ~ ., data = train_data,
+  method = "rf", metric = "ROC",
+  trControl = cv_smote,
+  tuneGrid = expand.grid(mtry = 3),
+  ntree = 300
+)
+
+# 4. Undersampling
+cv_under <- trainControl(
+  method = "cv", number = 5,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final",
+  sampling = "down"
+)
+set.seed(123)
+model_under <- train(
+  Diabetes ~ ., data = train_data,
+  method = "rf", metric = "ROC",
+  trControl = cv_under,
+  tuneGrid = expand.grid(mtry = 3),
+  ntree = 300
+)
+
+# 5. SMOTE + Undersampling
+cv_hybrid <- trainControl(
+  method = "cv", number = 5,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final",
+  sampling = "smote"
+)
+set.seed(123)
+model_hybrid <- train(
+  Diabetes ~ ., data = train_data,
+  method = "rf", metric = "ROC",
+  trControl = cv_hybrid,
+  tuneGrid = expand.grid(mtry = 3),
+  classwt = c("No" = 1, "Yes" = 5),
+  ntree = 300
+)
+
+cat("All five models trained successfully\n")
+```
+
+All five models were successfully trained using 5-fold cross-validation 
+on the same training set of 3,613 observations:
+
+1. **No balancing** — baseline Random Forest
+2. **Class weights** — minority class penalized 9x more
+3. **SMOTE** — synthetic minority samples generated within each fold
+4. **Undersampling** — majority class randomly reduced
+5. **Hybrid** — SMOTE combined with class weights (5x penalty)
+
+## Results Comparison
+
+We evaluate all five models on the same test set and compare their 
+performance across multiple metrics. This allows a fair, direct 
+comparison of each strategy's effectiveness for handling class imbalance.
+
+```{r evaluate-models}
+# Function to evaluate each model
+evaluate_model <- function(model, test_data, model_name) {
+  pred <- predict(model, test_data)
+  prob <- predict(model, test_data, type = "prob")[, "Yes"]
+  
+  cm <- confusionMatrix(pred, test_data$Diabetes, positive = "Yes")
+  roc_obj <- pROC::roc(test_data$Diabetes, prob)
+  
+  pr_obj <- evalmod(
+    scores = prob,
+    labels = ifelse(test_data$Diabetes == "Yes", 1, 0)
+  )
+  pr_aucs <- auc(pr_obj)
+  pr_auc <- pr_aucs[pr_aucs$curvetypes == "PRC", "aucs"]
+  
+  f1 <- F1_Score(
+    y_pred = pred,
+    y_true = test_data$Diabetes,
+    positive = "Yes"
+  )
+  
+  data.frame(
+    Model = model_name,
+    ROC_AUC = round(pROC::auc(roc_obj), 3),
+    PR_AUC = round(pr_auc, 3),
+    Sensitivity = round(cm$byClass["Sensitivity"], 3),
+    Specificity = round(cm$byClass["Specificity"], 3),
+    F1 = round(f1, 3),
+    Kappa = round(cm$overall["Kappa"], 3)
+  )
+}
+
+# Evaluate all models
+results <- rbind(
+  evaluate_model(model_none, test_data, "No Balancing"),
+  evaluate_model(model_weights, test_data, "Class Weights"),
+  evaluate_model(model_smote, test_data, "SMOTE"),
+  evaluate_model(model_under, test_data, "Undersampling"),
+  evaluate_model(model_hybrid, test_data, "SMOTE + Weights")
+)
+
+print(results)
+```
+
+The comparison reveals clear trade-offs between strategies:
+
+| Strategy | Strength | Weakness |
+|---|---|---|
+| No Balancing | High specificity (98.8%) | Very low sensitivity (14.7%) |
+| Class Weights | Similar to baseline | Lowest F1 (0.197) |
+| SMOTE | Best F1 (0.373) | Moderate sensitivity |
+| Undersampling | Highest sensitivity (81.1%) | Low specificity (67.2%) |
+| SMOTE + Weights | Balanced performance | Lower ROC-AUC |
+
+**Key insight:** No single strategy is optimal for all metrics. 
+The choice depends on the clinical context:
+
+- **Screening scenario** (maximize sensitivity): Undersampling with 
+sensitivity = 81.1% — catches most diabetic cases
+- **Balanced scenario** (maximize F1): SMOTE with F1 = 0.373
+- **Minimize false positives**: No balancing with specificity = 98.8%
+
+## Visual Comparison
+
+We visualize the comparison across all strategies to make the 
+trade-offs immediately apparent. Two key plots:
+
+1. **Bar chart** comparing all metrics across strategies
+2. **Sensitivity vs Specificity trade-off** plot
+
+```{r visual-comparison}
+# 1. Bar chart of all metrics
+results_long <- results %>%
+  pivot_longer(-Model, names_to = "Metric", values_to = "Value")
+
+ggplot(results_long, aes(x = Model, y = Value, fill = Model)) +
+  geom_col(alpha = 0.8) +
+  facet_wrap(~Metric, scales = "free_y") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none") +
+  labs(title = "Performance Comparison Across Imbalance Strategies",
+       x = "", y = "Value")
+
+# 2. Sensitivity vs Specificity trade-off
+ggplot(results, aes(x = Specificity, y = Sensitivity, 
+                    color = Model, label = Model)) +
+  geom_point(size = 4) +
+  geom_text(vjust = -0.8, size = 3) +
+  geom_abline(slope = -1, intercept = 1, 
+              linetype = "dashed", color = "grey") +
+  theme_minimal() +
+  labs(title = "Sensitivity vs Specificity Trade-off",
+       subtitle = "Points above the diagonal are better overall") +
+  theme(legend.position = "none")
+```
+
+The visualizations clearly illustrate the fundamental trade-off in 
+imbalanced classification:
+
+**Bar chart:** SMOTE achieves the best F1 score, while Undersampling 
+achieves the highest sensitivity at the cost of specificity.
+
+**Trade-off plot:** The diagonal represents the sensitivity-specificity 
+equilibrium. Strategies toward the upper-left are better for clinical 
+screening (high sensitivity), while strategies toward the lower-right 
+minimize false positives (high specificity).
+
+**Clinical recommendation:**
+- **Screening tool** → Undersampling (sensitivity = 81.1%)
+- **Diagnostic support** → SMOTE (best F1 = 0.373)
+- **Minimize false alarms** → No Balancing (specificity = 98.8%)
+
+## PR Curves Comparison
+
+The Precision-Recall curves provide the most complete picture of 
+minority class performance across all thresholds. A model with 
+higher PR-AUC is better at detecting diabetic cases across all 
+possible decision thresholds.
+
+```{r pr-curves}
+# Calculate probabilities for all models
+prob_none <- predict(model_none, test_data, type = "prob")[, "Yes"]
+prob_weights <- predict(model_weights, test_data, type = "prob")[, "Yes"]
+prob_smote <- predict(model_smote, test_data, type = "prob")[, "Yes"]
+prob_under <- predict(model_under, test_data, type = "prob")[, "Yes"]
+prob_hybrid <- predict(model_hybrid, test_data, type = "prob")[, "Yes"]
+
+# True labels
+true_labels <- ifelse(test_data$Diabetes == "Yes", 1, 0)
+
+# Calculate PR curves
+pr_all <- evalmod(
+  scores = join_scores(prob_none, prob_weights, 
+                       prob_smote, prob_under, prob_hybrid),
+  labels = join_labels(true_labels, true_labels,
+                       true_labels, true_labels, true_labels),
+  modnames = c("No Balancing", "Class Weights", 
+               "SMOTE", "Undersampling", "SMOTE + Weights")
+)
+
+# Plot PR curves
+autoplot(pr_all, curvetype = "PRC") +
+  theme_minimal() +
+  labs(title = "Precision-Recall Curves - All Strategies",
+       x = "Recall", y = "Precision")
+```
+
+The Precision-Recall curves confirm the results from the metrics table:
+
+- All strategies substantially outperform the random baseline 
+(horizontal line at prevalence = 10.5%)
+- **No Balancing and Class Weights** achieve high initial precision 
+but drop rapidly as recall increases
+- **SMOTE and Undersampling** maintain better precision across 
+higher recall ranges, making them more suitable for clinical 
+screening applications
+- The curves clearly visualize why PR-AUC is the most informative 
+metric for imbalanced datasets — it captures performance across 
+all possible thresholds for the minority class
+
+## Conclusions
+
+This analysis demonstrates the critical importance of addressing class 
+imbalance in clinical machine learning, and provides a comprehensive 
+comparison of five common strategies.
+
+**Key findings:**
+
+1. **Without any balancing strategy**, the model achieves high overall 
+accuracy (98.8% specificity) but almost completely fails to detect 
+diabetic cases (sensitivity = 14.7%) — a clinically dangerous outcome.
+
+2. **SMOTE** achieves the best overall balance between precision and 
+recall (F1 = 0.373), making it the recommended strategy when both 
+false positives and false negatives carry clinical costs.
+
+3. **Undersampling** achieves the highest sensitivity (81.1%), detecting 
+most diabetic cases at the cost of more false positives (specificity = 
+67.2%) — the preferred strategy for population screening.
+
+4. **Class weights** surprisingly underperformed compared to resampling 
+strategies, suggesting that synthetic data generation is more effective 
+than penalty-based approaches for this dataset.
+
+5. **No single strategy is universally optimal** — the choice must be 
+driven by the clinical context and the relative costs of false positives 
+vs false negatives.
+
+**The fundamental trade-off:**
+
+| Clinical Context | Recommended Strategy | Reason |
+|---|---|---|
+| Population screening | Undersampling | Maximize sensitivity |
+| Diagnostic support | SMOTE | Best F1 balance |
+| Minimize false alarms | No Balancing | Maximize specificity |
+
+**Limitations:**
+
+- Results are specific to this dataset and may not generalize
+- Only Random Forest was tested — other algorithms may respond 
+differently to each strategy
+- SMOTE variants (ADASYN, Borderline-SMOTE) were not explored
+
+**Future directions:**
+
+- Compare SMOTE variants (ADASYN, Borderline-SMOTE, SVM-SMOTE)
+- Test strategies with other algorithms (XGBoost, Logistic Regression)
+- Apply cost-sensitive learning with explicit misclassification costs
+- Validate findings on an independent clinical dataset
+
+
+
